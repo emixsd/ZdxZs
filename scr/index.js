@@ -622,6 +622,23 @@ app.get("/health", (req, res) => {
   });
 });
 
+// ─── Erros do Express (JSON malformado, corpo grande etc.) ───────────────────
+// Sem este handler o Express devolvia a página padrão dele, com stack trace e
+// caminhos do servidor, para qualquer POST com JSON inválido — antes mesmo da
+// checagem de secret. Resposta curta e genérica, como nas demais rotas.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  const status =
+    Number.isInteger(err?.status) && err.status >= 400 && err.status < 500 ? err.status : 500;
+  auditLog(status >= 500 ? "ERROR" : "WARN", "request_error", {
+    ip: req.ip,
+    path: req.path,
+    status,
+    type: err?.type || err?.name,
+  });
+  res.status(status).json({ error: status >= 500 ? "Erro interno." : "Requisição inválida." });
+});
+
 // ─── Erros não tratados ───────────────────────────────────────────────────────
 // Registra e alerta em vez de derrubar o processo silenciosamente.
 process.on("unhandledRejection", (reason) => {
