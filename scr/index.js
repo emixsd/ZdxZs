@@ -2,7 +2,7 @@ const express = require("express");
 const crypto = require("crypto");
 const rateLimit = require("express-rate-limit");
 const { version: VERSION } = require("../package.json");
-const { config } = require("./config");
+const { config, normalizarTipo, modeloDoTipo } = require("./config");
 const { createDocument, baixarArquivoAssinado } = require("./zapsign");
 const { updateTicket, uploadAttachment, buscarTagsDoTicketObrigatorio } = require("./zendesk");
 const {
@@ -29,6 +29,11 @@ const {
   removerJobZendesk,
   carregarJobsRecuperaveis,
   limparJobsFinalizadosAntigos,
+  salvarEventoZapSign,
+  agendarRetentativaEvento,
+  marcarEventoFalhou,
+  removerEventoZapSign,
+  carregarEventosPendentes,
 } = require("./jobStore");
 
 const INTERVALO_WORKER_MS = 60 * 1000;
@@ -211,7 +216,11 @@ async function processarZendeskJob(jobRecebido) {
       docState = resumirDocumentoZapSign(doc);
       await marcarDocumentoCriado(ticket_id, docState);
 
-      auditLog("INFO", "document_created", { ticket_id, email: mascararEmailOpcional(dadosTicket.email) });
+      auditLog("INFO", "document_created", {
+        ticket_id,
+        tipo: dadosTicket.tipo || "contrato_padrao",
+        email: mascararEmailOpcional(dadosTicket.email),
+      });
       if (Array.isArray(doc.answers)) {
         auditLog("INFO", "template_variables_filled", {
           ticket_id,
@@ -238,7 +247,7 @@ async function processarZendeskJob(jobRecebido) {
       : "";
 
     await updateTicket(ticket_id, {
-      comment: `📄 Documento enviado para assinatura.\n${linkAssinatura}${avisoDocumento}${avisoTelefone}`,
+      comment: `📄 Documento enviado para assinatura${dadosTicket.tipo ? ` (${dadosTicket.tipo})` : ""}.\n${linkAssinatura}${avisoDocumento}${avisoTelefone}`,
       tagsAdicionar: ["documento_enviado"],
     });
 
@@ -327,12 +336,22 @@ async function processarJobsPendentes() {
 
     const jobs = (await carregarJobsRecuperaveis())
       .filter((job) => !processando.has(String(job.ticket_id)));
-    if (jobs.length === 0) return;
+    if (jobs.length > 0) {
+      auditLog("INFO", "pending_jobs_found", { count: jobs.length });
+      for (const job of jobs) {
+        if (encerrando) break;
+        await processarZendeskJob(job);
+      }
+    }
 
-    auditLog("INFO", "pending_jobs_found", { count: jobs.length });
-    for (const job of jobs) {
-      if (encerrando) break;
-      await processarZendeskJob(job);
+    const eventos = (await carregarEventosPendentes())
+      .filter((evento) => !eventosEmProcessamento.has(evento.id));
+    if (eventos.length > 0) {
+      auditLog("INFO", "pending_zapsign_events_found", { count: eventos.length });
+      for (const evento of eventos) {
+        if (encerrando) break;
+        await processarEventoZapSign(evento);
+      }
     }
   } catch (err) {
     auditLog("ERROR", "job_worker_failed", { error: err.message });
@@ -357,6 +376,8 @@ app.post("/webhook/zendesk", webhookLimiter, validateWebhookSecret, async (req, 
     const template_id = textoOpcional(body.template_id);
     const valor = textoOpcional(body.valor);
     const documentoIdentificacao = textoOpcional(body.cpf || body.documento || body.passaporte);
+    // Sem "tipo" = contrato padrão (fluxo original). Com "tipo" = modelo próprio.
+    const tipo = normalizarTipo(body.tipo);
 
     // Documento digitado errado não bloqueia o envio — só gera aviso no log e no ticket
     const documentoValido = validateIdentityDocument(documentoIdentificacao);
@@ -378,7 +399,14 @@ app.post("/webhook/zendesk", webhookLimiter, validateWebhookSecret, async (req, 
     if (!emailValido && !phoneValido) errors.push("email ou phone valido obrigatorio");
     if (!documentoIdentificacao) errors.push("CPF ou passaporte obrigatório");
     if (template_id === null || valor === null) errors.push("template_id/valor com formato inválido");
-    if (!template_id && !config.zapsign.templateId && !config.zapsign.pdfUrl) {
+    if (tipo === null) {
+      errors.push("tipo com formato inválido (use letras minúsculas, números e _)");
+    } else if (tipo) {
+      // Nunca cair no modelo do contrato quando o tipo pedido não tem modelo
+      if (!modeloDoTipo(tipo)) {
+        errors.push(`tipo "${tipo}" sem modelo configurado (ZAPSIGN_TEMPLATE_ID_${tipo.toUpperCase()})`);
+      }
+    } else if (!template_id && !config.zapsign.templateId && !config.zapsign.pdfUrl) {
       errors.push("template_id e obrigatorio quando ZAPSIGN_TEMPLATE_ID ou ZAPSIGN_PDF_URL nao estiver configurado");
     }
 
@@ -390,6 +418,7 @@ app.post("/webhook/zendesk", webhookLimiter, validateWebhookSecret, async (req, 
     // 3. Log de auditoria (dados pessoais mascarados)
     auditLog("INFO", "request_received", {
       ticket_id,
+      tipo: tipo || "contrato_padrao",
       email: mascararEmailOpcional(emailParaEnvio),
       documento: maskIdentityDocument(documentoIdentificacao),
       documento_valido: documentoValido,
@@ -403,6 +432,7 @@ app.post("/webhook/zendesk", webhookLimiter, validateWebhookSecret, async (req, 
     }
 
     const dadosTicket = {
+      tipo,
       template_id,
       name,
       email: emailParaEnvio,
@@ -532,25 +562,84 @@ async function processarDocumentoRecusado({ ticket_id, signer_email, motivo }) {
   auditLog("INFO", "ticket_updated_refused", { ticket_id, signer_email: mascararEmailOpcional(signer_email) });
 }
 
-// Webhooks da ZapSign sendo processados após o 200 (aguardados no encerramento)
+// Eventos da ZapSign sendo processados (aguardados no encerramento)
 let webhooksZapSignEmAndamento = 0;
+const eventosEmProcessamento = new Set();
 
-async function executarComAlerta(titulo, evento, { ticket_id, signer_email }, fn) {
+const TITULO_FALHA_EVENTO = {
+  signed: "❌ Falha ao processar assinatura",
+  refused: "❌ Falha ao registrar recusa",
+};
+
+// O evento já está gravado no disco: some daqui só depois que o ticket foi
+// atualizado. Erro temporário do Zendesk vira retentativa (1, 5 e 15 min).
+async function processarEventoZapSign(evento) {
+  if (!evento || eventosEmProcessamento.has(evento.id)) return;
+  eventosEmProcessamento.add(evento.id);
   webhooksZapSignEmAndamento++;
+
+  const { ticket_id, tipo, signer_email } = evento;
   try {
-    await fn();
+    if (tipo === "signed") {
+      await processarDocumentoAssinado({ ticket_id, doc: { token: evento.doc_token }, signer_email });
+    } else {
+      await processarDocumentoRecusado({ ticket_id, signer_email, motivo: evento.motivo });
+    }
+    await removerEventoZapSign(evento.id);
   } catch (err) {
-    const externalError = getExternalErrorInfo(err);
-    auditLog("ERROR", evento, {
-      ticket_id,
-      error: err.message,
-      status: externalError.status,
-      response_data: externalError.data,
-    });
-    await sendErrorAlert({ title: titulo, ticket_id, email: signer_email, error: err.message });
+    await tratarFalhaEventoZapSign(evento, err);
   } finally {
+    eventosEmProcessamento.delete(evento.id);
     webhooksZapSignEmAndamento--;
   }
+}
+
+async function tratarFalhaEventoZapSign(evento, err) {
+  const { id, ticket_id, tipo, signer_email } = evento;
+  const externalError = getExternalErrorInfo(err);
+  auditLog("ERROR", tipo === "signed" ? "zapsign_webhook_failed" : "zapsign_webhook_refused_failed", {
+    ticket_id,
+    retries: evento.retries || 0,
+    error: err.message,
+    status: externalError.status,
+    response_data: externalError.data,
+  });
+
+  try {
+    if (isTransientError(err) && (evento.retries || 0) < MAX_RETENTATIVAS) {
+      const atualizado = await agendarRetentativaEvento(id, err);
+      auditLog("WARN", "zapsign_event_retry_scheduled", {
+        ticket_id,
+        tipo,
+        retries: atualizado?.retries,
+        next_attempt_at: atualizado?.next_attempt_at,
+      });
+      return;
+    }
+    await marcarEventoFalhou(id, err);
+  } catch (storeErr) {
+    auditLog("ERROR", "zapsign_event_mark_failed_error", { ticket_id, error: storeErr.message });
+  }
+
+  await sendErrorAlert({ title: TITULO_FALHA_EVENTO[tipo], ticket_id, email: signer_email, error: err.message });
+}
+
+// Grava o evento antes do 200: se não der para gravar, responde 500 e a
+// ZapSign pode reenviar.
+async function registrarEventoEResponder(res, dadosEvento) {
+  let evento;
+  try {
+    evento = await salvarEventoZapSign(dadosEvento);
+  } catch (err) {
+    auditLog("ERROR", "zapsign_event_persist_failed", {
+      ticket_id: dadosEvento.ticket_id,
+      tipo: dadosEvento.tipo,
+      error: err.message,
+    });
+    return res.status(500).json({ error: "Falha ao registrar evento." });
+  }
+  res.status(200).json({ status: "ok" });
+  await processarEventoZapSign(evento);
 }
 
 app.post("/webhook/zapsign", webhookLimiter, validateZapSignSecret, async (req, res) => {
@@ -583,13 +672,12 @@ app.post("/webhook/zapsign", webhookLimiter, validateZapSignSecret, async (req, 
 
     if (isFullySigned && ticketIdValido) {
       auditLog("INFO", "document_signed", { ticket_id, signer_email: mascararEmailOpcional(signer_email) });
-      res.status(200).json({ status: "ok" });
-      await executarComAlerta(
-        "❌ Falha ao processar assinatura",
-        "zapsign_webhook_failed",
-        { ticket_id, signer_email },
-        () => processarDocumentoAssinado({ ticket_id, doc, signer_email })
-      );
+      await registrarEventoEResponder(res, {
+        ticket_id,
+        tipo: "signed",
+        doc_token: doc.token,
+        signer_email,
+      });
       return;
     }
 
@@ -604,13 +692,7 @@ app.post("/webhook/zapsign", webhookLimiter, validateZapSignSecret, async (req, 
         signer_email: mascararEmailOpcional(signer_email),
         motivo_informado: motivo.length > 0,
       });
-      res.status(200).json({ status: "ok" });
-      await executarComAlerta(
-        "❌ Falha ao registrar recusa",
-        "zapsign_webhook_refused_failed",
-        { ticket_id, signer_email },
-        () => processarDocumentoRecusado({ ticket_id, signer_email, motivo })
-      );
+      await registrarEventoEResponder(res, { ticket_id, tipo: "refused", signer_email, motivo });
       return;
     }
 

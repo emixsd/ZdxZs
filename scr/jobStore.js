@@ -210,6 +210,8 @@ async function limparJobsFinalizadosAntigos() {
   const files = await fs.readdir(jobsDir);
   let removidos = 0;
 
+  removidos += await limparEventosFalhosAntigos();
+
   for (const file of files) {
     if (!file.endsWith(".json")) continue;
 
@@ -231,8 +233,146 @@ async function limparJobsFinalizadosAntigos() {
   return removidos;
 }
 
+// ─── Eventos da ZapSign (assinado/recusado) ──────────────────────────────────
+// Gravados antes do 200 para a ZapSign: se o Zendesk estiver fora, o worker
+// tenta de novo em vez de o ticket ficar sem a assinatura/recusa.
+const eventosDir = path.join(jobsDir, "zapsign-eventos");
+const TIPOS_EVENTO = ["signed", "refused"];
+
+function idEvento(ticketId, tipo) {
+  return `${normalizarTicketId(ticketId)}-${tipo}`;
+}
+
+function caminhoEvento(id) {
+  return path.join(eventosDir, `${id}.json`);
+}
+
+async function lerEventoZapSign(id) {
+  try {
+    return JSON.parse(await fs.readFile(caminhoEvento(id), "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+/**
+ * Grava o evento. Um evento igual ainda pendente não é sobrescrito (webhook
+ * repetido não zera as retentativas); um que já falhou de vez é recriado.
+ */
+async function salvarEventoZapSign({ ticket_id, tipo, doc_token = "", signer_email = "", motivo = "" }) {
+  if (!TIPOS_EVENTO.includes(tipo)) throw new Error(`Tipo de evento invalido: ${tipo}`);
+  const id = idEvento(ticket_id, tipo);
+  const existing = await lerEventoZapSign(id);
+  if (existing && existing.status === "pending") return existing;
+
+  const now = new Date().toISOString();
+  const evento = {
+    id,
+    ticket_id: String(ticket_id),
+    tipo,
+    status: "pending",
+    retries: 0,
+    created_at: now,
+    updated_at: now,
+    doc_token: String(doc_token || ""),
+    signer_email: String(signer_email || ""),
+    motivo: String(motivo || ""),
+  };
+  await fs.mkdir(eventosDir, { recursive: true, mode: 0o700 });
+  await escreverJsonAtomico(caminhoEvento(id), evento);
+  return evento;
+}
+
+async function atualizarEventoZapSign(id, patch) {
+  const existing = await lerEventoZapSign(id);
+  if (!existing) return null;
+  const evento = { ...existing, ...patch, updated_at: new Date().toISOString() };
+  if (evento.status === "failed" && evento.signer_email) {
+    evento.signer_email = maskEmail(evento.signer_email);
+  }
+  await escreverJsonAtomico(caminhoEvento(id), evento);
+  return evento;
+}
+
+async function agendarRetentativaEvento(id, err) {
+  const existing = await lerEventoZapSign(id);
+  const retries = (existing?.retries || 0) + 1;
+  const esperaMs = BACKOFF_RETENTATIVAS_MS[Math.min(retries, MAX_RETENTATIVAS) - 1];
+  return atualizarEventoZapSign(id, {
+    retries,
+    next_attempt_at: new Date(Date.now() + esperaMs).toISOString(),
+    last_error: { message: err.message, failed_at: new Date().toISOString() },
+  });
+}
+
+async function marcarEventoFalhou(id, err) {
+  return atualizarEventoZapSign(id, {
+    status: "failed",
+    last_error: { message: err.message, failed_at: new Date().toISOString() },
+  });
+}
+
+async function removerEventoZapSign(id) {
+  try {
+    await fs.unlink(caminhoEvento(id));
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+}
+
+async function listarArquivosEventos() {
+  try {
+    return (await fs.readdir(eventosDir)).filter((file) => file.endsWith(".json"));
+  } catch (err) {
+    if (err.code === "ENOENT") return [];
+    throw err;
+  }
+}
+
+async function carregarEventosPendentes(agora = Date.now()) {
+  const eventos = [];
+  for (const file of await listarArquivosEventos()) {
+    try {
+      const evento = JSON.parse(await fs.readFile(path.join(eventosDir, file), "utf8"));
+      if (evento.status !== "pending") continue;
+      const proxima = Date.parse(evento.next_attempt_at || "");
+      if (Number.isFinite(proxima) && proxima > agora) continue;
+      eventos.push(evento);
+    } catch {
+      // Ignora arquivo corrompido para nao travar o worker.
+    }
+  }
+  return eventos.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+}
+
+async function limparEventosFalhosAntigos() {
+  let removidos = 0;
+  for (const file of await listarArquivosEventos()) {
+    try {
+      const evento = JSON.parse(await fs.readFile(path.join(eventosDir, file), "utf8"));
+      if (evento.status !== "failed") continue;
+      const updatedAt = Date.parse(evento.updated_at || evento.created_at || "");
+      if (Number.isFinite(updatedAt) && Date.now() - updatedAt > RETENCAO_JOBS_FINALIZADOS_MS) {
+        await fs.unlink(path.join(eventosDir, file));
+        removidos++;
+      }
+    } catch {
+      // Ignora arquivo corrompido.
+    }
+  }
+  return removidos;
+}
+
 module.exports = {
   MAX_RETENTATIVAS,
+  salvarEventoZapSign,
+  lerEventoZapSign,
+  agendarRetentativaEvento,
+  marcarEventoFalhou,
+  removerEventoZapSign,
+  carregarEventosPendentes,
+  limparEventosFalhosAntigos,
   lerJob,
   salvarJobZendesk,
   agendarRetentativa,

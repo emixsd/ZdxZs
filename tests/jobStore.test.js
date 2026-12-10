@@ -75,3 +75,48 @@ test("needs_review após criação mascara e-mail do signatário", async () => {
   assert.equal(job.zapsign_doc.sign_url, "https://example.com/sign");
   assert.equal(job.payload.cpf, "***.***.247-25");
 });
+
+test("evento da ZapSign fica gravado até ser removido e respeita o backoff", async () => {
+  const evento = await jobStore.salvarEventoZapSign({
+    ticket_id: "9001",
+    tipo: "signed",
+    doc_token: "tok",
+    signer_email: "maria.silva@example.com",
+  });
+  assert.equal(evento.status, "pending");
+  assert.ok((await jobStore.carregarEventosPendentes()).some((e) => e.id === evento.id));
+
+  // Webhook repetido não zera as retentativas
+  await jobStore.agendarRetentativaEvento(evento.id, erroTemporario());
+  const repetido = await jobStore.salvarEventoZapSign({ ticket_id: "9001", tipo: "signed", doc_token: "tok" });
+  assert.equal(repetido.retries, 1);
+
+  const agora = Date.now();
+  assert.ok(!(await jobStore.carregarEventosPendentes(agora)).some((e) => e.id === evento.id));
+  assert.ok((await jobStore.carregarEventosPendentes(agora + 2 * 60 * 1000)).some((e) => e.id === evento.id));
+
+  await jobStore.removerEventoZapSign(evento.id);
+  assert.equal(await jobStore.lerEventoZapSign(evento.id), null);
+});
+
+test("evento que falhou de vez mascara e-mail e pode ser recriado", async () => {
+  const evento = await jobStore.salvarEventoZapSign({
+    ticket_id: "9002",
+    tipo: "refused",
+    signer_email: "maria.silva@example.com",
+    motivo: "nao concordo",
+  });
+  const falho = await jobStore.marcarEventoFalhou(evento.id, new Error("x"));
+  assert.equal(falho.signer_email, "ma***@example.com");
+  assert.ok(!(await jobStore.carregarEventosPendentes()).some((e) => e.id === evento.id));
+
+  const novo = await jobStore.salvarEventoZapSign({ ticket_id: "9002", tipo: "refused", signer_email: "maria.silva@example.com" });
+  assert.equal(novo.status, "pending");
+  assert.equal(novo.retries, 0);
+});
+
+test("eventos não entram na fila de jobs", async () => {
+  await jobStore.salvarEventoZapSign({ ticket_id: "9003", tipo: "signed" });
+  const jobs = await jobStore.carregarJobsRecuperaveis(Date.now() + 60 * 60 * 1000);
+  assert.ok(jobs.every((j) => j.ticket_id !== "9003"));
+});

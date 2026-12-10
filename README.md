@@ -29,6 +29,8 @@ Ticket atualizado ◄── Middleware ◄── Webhook ZapSign ◄── Assin
 - **Proteção contra duplicatas** — não cria novo documento se o ticket já tem `documento_enviado`, `documento_assinado` ou `documento_recusado`; webhooks repetidos da ZapSign são ignorados
 - **Tags preservadas** — as tags do ticket são lidas antes de cada atualização e gravadas com `safe_update`; se a leitura falhar, nada é gravado
 - **Retentativa automática** — erros temporários (rede, 429, 5xx) são refeitos em 1, 5 e 15 minutos; o alerta no Slack só sai quando desiste
+- **Assinatura e recusa não se perdem** — o aviso da ZapSign é gravado em `JOB_STORAGE_DIR/zapsign-eventos/` antes de responder 200; se o Zendesk estiver fora, o worker tenta de novo (1, 5 e 15 min)
+- **Troca de canal só quando a ZapSign recusa** — se o WhatsApp (ou o e-mail) é rejeitado com 4xx, o envio sai pelo outro canal; em 5xx/timeout não repete, para não criar dois documentos
 - **Revisão manual quando há dúvida** — se a criação na ZapSign não teve confirmação (timeout/5xx), o job vai para `needs_review` e não é recriado automaticamente, para não mandar dois contratos ao cliente
 - **Documento com erro de digitação não trava o envio** — CPF/passaporte inválido segue para a ZapSign com um aviso na nota interna do ticket; só é recusado se vier vazio
 - **Audit logs** — JSON estruturado, com CPF/passaporte e e-mail mascarados
@@ -49,6 +51,23 @@ Cada ticket recebido vira um arquivo em `JOB_STORAGE_DIR` (padrão `data/zendesk
 | `needs_review` | Documento **pode** existir na ZapSign | Conferir na ZapSign (pasta `/zendesk/`, `external_id` `zendesk-<ticket>`); se não existir, apagar o arquivo do job e disparar de novo |
 
 Obs.: quando `ZAPSIGN_TEMPLATE_ID` está definido, ele tem prioridade sobre o `template_id` enviado pelo Zendesk.
+
+## Outros documentos (tipo)
+
+O mesmo middleware envia outros documentos além do contrato. O gatilho do Zendesk manda
+`"tipo"` no corpo do webhook e o Render tem o modelo daquele tipo:
+
+| Corpo do webhook | Modelo usado |
+|---|---|
+| sem `tipo` | `ZAPSIGN_TEMPLATE_ID` (contrato, como sempre foi) |
+| `"tipo": "carta_saude"` | `ZAPSIGN_TEMPLATE_ID_CARTA_SAUDE` |
+| `"tipo": "<outro>"` | `ZAPSIGN_TEMPLATE_ID_<OUTRO>` |
+
+Se o tipo não tiver modelo no Render, o webhook responde 400 e nada é enviado. Ele nunca usa
+o modelo do contrato no lugar. As variáveis do modelo, as tags (`documento_enviado`,
+`documento_assinado`, `documento_recusado`) e a assinatura funcionam igual para todos os
+tipos. Por isso, um mesmo ticket recebe um documento só. Para separar os fluxos no
+Zendesk, use a tag que disparou o gatilho (ex.: `enviar_carta_saude`).
 
 ## Testes
 

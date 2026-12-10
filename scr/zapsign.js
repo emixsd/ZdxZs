@@ -1,5 +1,5 @@
 const axios = require('axios');
-const { config } = require('./config');
+const { config, modeloDoTipo } = require('./config');
 const { auditLog, getExternalErrorInfo, validateCPF, normalizarTelefone } = require('./utils');
 
 const zapsignApi = axios.create({
@@ -22,12 +22,20 @@ function getResponseText(err) {
   }
 }
 
+// Só 4xx: a ZapSign recusou o pedido, então nada foi criado e dá para tentar
+// pelo outro canal. Em 5xx/timeout o documento pode já existir — repetir a
+// criação mandaria dois documentos ao cliente.
+function isPedidoRecusado(err) {
+  const status = err.response?.status;
+  return Number.isInteger(status) && status >= 400 && status < 500;
+}
+
 function isWhatsappDeliveryError(err) {
-  return !!err.response && /whatsapp|send_automatic_whatsapp|\bwa\b|wpp/.test(getResponseText(err));
+  return isPedidoRecusado(err) && /whatsapp|send_automatic_whatsapp|\bwa\b|wpp/.test(getResponseText(err));
 }
 
 function isEmailDeliveryError(err) {
-  return !!err.response && /e-?mail|send_automatic_email/.test(getResponseText(err));
+  return isPedidoRecusado(err) && /e-?mail|send_automatic_email/.test(getResponseText(err));
 }
 
 function getFirstSigner(payload) {
@@ -106,10 +114,22 @@ async function criarDocumentoViaModelo(params) {
   const telefone = params.phone || params.telefone || '';
   const documento = params.cpf || params.documento || params.passaporte || '';
   const ticketId = params.ticket_id || params.ticketId || '';
-  // Prefer the Render/env template so production is not affected by an old
-  // sandbox template_id still being sent by Zendesk.
-  const templateSource = config.zapsign.templateId ? 'env' : 'request';
-  const templateId = config.zapsign.templateId || params.template_id;
+  const tipo = params.tipo || '';
+  // Com "tipo", o modelo é só o ZAPSIGN_TEMPLATE_ID_<TIPO> — nunca cai no contrato.
+  // Sem "tipo", o do Render ganha do template_id do Zendesk (evita um token
+  // antigo do sandbox ainda enviado pelo gatilho).
+  let templateSource;
+  let templateId;
+  if (tipo) {
+    templateSource = 'tipo';
+    templateId = modeloDoTipo(tipo);
+    if (!templateId) {
+      throw new Error(`Nenhum modelo configurado para o tipo "${tipo}" (ZAPSIGN_TEMPLATE_ID_${tipo.toUpperCase()}).`);
+    }
+  } else {
+    templateSource = config.zapsign.templateId ? 'env' : 'request';
+    templateId = config.zapsign.templateId || params.template_id;
+  }
   const organizacao = params.organizacao || '';
   const assunto = params.assunto || '';
   const valor = params.valor || '';
@@ -151,9 +171,12 @@ async function criarDocumentoViaModelo(params) {
       err.response?.status === 404
       && String(err.response?.data?.detail || '').includes('No Template')
     ) {
-      const hint = templateSource === 'env'
-        ? 'Verifique se ZAPSIGN_TEMPLATE_ID no Render e o token do modelo da conta de producao.'
-        : 'Verifique se o template_id enviado pelo Zendesk e o token do modelo da conta de producao.';
+      const hints = {
+        tipo: `Verifique se ZAPSIGN_TEMPLATE_ID_${tipo.toUpperCase()} no Render e o token do modelo da conta de producao.`,
+        env: 'Verifique se ZAPSIGN_TEMPLATE_ID no Render e o token do modelo da conta de producao.',
+        request: 'Verifique se o template_id enviado pelo Zendesk e o token do modelo da conta de producao.',
+      };
+      const hint = hints[templateSource];
       err.message = `${err.message} - modelo ZapSign nao encontrado. ${hint}`;
     }
     throw err;
@@ -210,7 +233,8 @@ async function criarDocumentoViaUpload(params) {
  * Função principal — decide entre modelo ou upload conforme configuração.
  */
 async function criarDocumento(dadosTicket) {
-  if (config.zapsign.templateId || dadosTicket.template_id) {
+  // Tipo explícito sempre usa o modelo dele (o PDF de fallback é do contrato)
+  if (dadosTicket.tipo || config.zapsign.templateId || dadosTicket.template_id) {
     return criarDocumentoViaModelo(dadosTicket);
   }
 
