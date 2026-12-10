@@ -1,6 +1,6 @@
 const axios = require('axios');
 const { config } = require('./config');
-const { auditLog, getExternalErrorInfo, validateCPF } = require('./utils');
+const { auditLog, getExternalErrorInfo, validateCPF, normalizarTelefone } = require('./utils');
 
 const zapsignApi = axios.create({
   baseURL: config.zapsign.baseUrl,
@@ -114,16 +114,15 @@ async function criarDocumentoViaModelo(params) {
   const assunto = params.assunto || '';
   const valor = params.valor || '';
 
-  const phoneClean = limparTelefone(telefone);
-  const hasPhone = phoneClean.length >= 10;
-  const sendAutomaticWhatsapp = config.zapsign.sendAutomaticWhatsapp && hasPhone;
+  const fone = telefoneDoSignatario(telefone);
+  const sendAutomaticWhatsapp = config.zapsign.sendAutomaticWhatsapp && fone.valido;
 
   const payload = {
     template_id: templateId,
     signer_name: nome,
     signer_email: email || '',
-    signer_phone_country: '55',
-    signer_phone_number: phoneClean,
+    signer_phone_country: fone.country,
+    signer_phone_number: fone.number,
     send_automatic_email: !!email,
     send_automatic_whatsapp: sendAutomaticWhatsapp,
     external_id: `zendesk-${ticketId}`,
@@ -173,9 +172,8 @@ async function criarDocumentoViaUpload(params) {
   const ticketId = params.ticket_id || params.ticketId || '';
   const assunto = params.assunto || '';
 
-  const phoneClean = limparTelefone(telefone);
-  const hasPhone = phoneClean.length >= 10;
-  const sendAutomaticWhatsapp = config.zapsign.sendAutomaticWhatsapp && hasPhone;
+  const fone = telefoneDoSignatario(telefone);
+  const sendAutomaticWhatsapp = config.zapsign.sendAutomaticWhatsapp && fone.valido;
 
   const payload = {
     name: `Contrato - Ticket #${ticketId} - ${assunto || 'Documento'}`,
@@ -188,8 +186,8 @@ async function criarDocumentoViaUpload(params) {
       {
         name: nome,
         email: email || '',
-        phone_country: '55',
-        phone_number: phoneClean,
+        phone_country: fone.country,
+        phone_number: fone.number,
         auth_mode: 'assinaturaTela',
         send_automatic_email: !!email,
         send_automatic_whatsapp: sendAutomaticWhatsapp,
@@ -276,11 +274,14 @@ function criarCamposModelo(campos) {
 }
 
 /**
- * Remove caracteres não numéricos do telefone.
+ * DDI e número do signatário. Telefone ausente ou inválido não manda
+ * WhatsApp: o documento segue só por e-mail.
  */
-function limparTelefone(telefone) {
-  if (!telefone) return '';
-  return String(telefone).replace(/\D/g, '').replace(/^55/, '');
+function telefoneDoSignatario(telefone) {
+  const normalizado = normalizarTelefone(telefone);
+  return normalizado
+    ? { country: normalizado.country, number: normalizado.number, valido: true }
+    : { country: '55', number: '', valido: false };
 }
 
 module.exports = {

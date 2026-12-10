@@ -7,6 +7,7 @@ const {
   maskEmail,
   isTransientError,
   requestMayHaveSucceeded,
+  normalizarTelefone,
 } = require("../scr/utils");
 
 function axiosError({ status, code } = {}) {
@@ -50,4 +51,35 @@ test("requestMayHaveSucceeded: timeout/5xx são incertos, 4xx e sem conexão nã
   assert.equal(requestMayHaveSucceeded(axiosError({ status: 429 })), false);
   assert.equal(requestMayHaveSucceeded(axiosError({ status: 400 })), false);
   assert.equal(requestMayHaveSucceeded(new TypeError("bug")), false);
+});
+
+test("normalizarTelefone: formato do formulário (+DDI)", () => {
+  assert.deepEqual(normalizarTelefone("+5551991234567"), { country: "55", number: "51991234567" });
+  // DDD 55 (Santa Maria/RS) não pode ser confundido com o DDI.
+  assert.deepEqual(normalizarTelefone("+5555991234567"), { country: "55", number: "55991234567" });
+  assert.deepEqual(normalizarTelefone("+14155550123"), { country: "1", number: "4155550123" });
+  assert.deepEqual(normalizarTelefone("+351912345678"), { country: "351", number: "912345678" });
+  assert.deepEqual(normalizarTelefone("+54 9 11 2345-6789"), { country: "54", number: "91123456789" });
+  assert.deepEqual(normalizarTelefone("0044 7911 123456"), { country: "44", number: "7911123456" });
+});
+
+test("normalizarTelefone: sem DDI é tratado como Brasil", () => {
+  assert.deepEqual(normalizarTelefone("55991234567"), { country: "55", number: "55991234567" });
+  assert.deepEqual(normalizarTelefone("(51) 99123-4567"), { country: "55", number: "51991234567" });
+  assert.deepEqual(normalizarTelefone("5551991234567"), { country: "55", number: "51991234567" });
+  assert.deepEqual(normalizarTelefone("555533221100"), { country: "55", number: "5533221100" });
+  assert.deepEqual(normalizarTelefone("051991234567"), { country: "55", number: "51991234567" });
+  assert.deepEqual(normalizarTelefone("1133221100"), { country: "55", number: "1133221100" });
+});
+
+test("normalizarTelefone: corrige DDI repetido e recusa números incompletos", () => {
+  assert.deepEqual(normalizarTelefone("+555551991234567"), { country: "55", number: "51991234567" });
+  assert.deepEqual(normalizarTelefone("+55051991234567"), { country: "55", number: "51991234567" });
+  assert.equal(normalizarTelefone("991234567"), null);
+  assert.equal(normalizarTelefone("+55 51 9912"), null);
+  assert.equal(normalizarTelefone("+1 415 555"), null);
+  assert.equal(normalizarTelefone("+999123456789"), null);
+  assert.equal(normalizarTelefone("+"), null);
+  assert.equal(normalizarTelefone(""), null);
+  assert.equal(normalizarTelefone(null), null);
 });

@@ -100,6 +100,81 @@ function maskEmail(email) {
   return `${user.slice(0, 2)}***@${domain}`;
 }
 
+// Códigos de país (DDI) da E.164. Nenhum código é prefixo de outro, então o
+// primeiro que casar com o começo do número é o certo, qualquer que seja a
+// ordem de busca.
+const CODIGOS_PAIS = new Set([
+  "1", "7",
+  "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44",
+  "45", "46", "47", "48", "49", "51", "52", "53", "54", "55", "56", "57", "58",
+  "60", "61", "62", "63", "64", "65", "66", "81", "82", "84", "86", "90", "91",
+  "92", "93", "94", "95", "98",
+  "211", "212", "213", "216", "218", "220", "221", "222", "223", "224", "225",
+  "226", "227", "228", "229", "230", "231", "232", "233", "234", "235", "236",
+  "237", "238", "239", "240", "241", "242", "243", "244", "245", "246", "247",
+  "248", "249", "250", "251", "252", "253", "254", "255", "256", "257", "258",
+  "260", "261", "262", "263", "264", "265", "266", "267", "268", "269", "290",
+  "291", "297", "298", "299", "350", "351", "352", "353", "354", "355", "356",
+  "357", "358", "359", "370", "371", "372", "373", "374", "375", "376", "377",
+  "378", "379", "380", "381", "382", "383", "385", "386", "387", "389", "420",
+  "421", "423", "500", "501", "502", "503", "504", "505", "506", "507", "508",
+  "509", "590", "591", "592", "593", "594", "595", "596", "597", "598", "599",
+  "670", "672", "673", "674", "675", "676", "677", "678", "679", "680", "681",
+  "682", "683", "685", "686", "687", "688", "689", "690", "691", "692", "800",
+  "808", "850", "852", "853", "855", "856", "870", "878", "880", "881", "882",
+  "883", "886", "888", "960", "961", "962", "963", "964", "965", "966", "967",
+  "968", "970", "971", "972", "973", "974", "975", "976", "977", "979", "992",
+  "993", "994", "995", "996", "998",
+]);
+
+// Número nacional brasileiro: DDD (11–99, sem zero) + 8 dígitos (fixo) ou
+// 9 + 8 dígitos (celular).
+function numeroBrasileiroValido(nacional) {
+  return /^[1-9][1-9](?:9\d{8}|[2-8]\d{7})$/.test(nacional);
+}
+
+/**
+ * Separa DDI e número para a ZapSign. Devolve { country, number } ou null
+ * quando não dá para usar o telefone com segurança.
+ *
+ * - "+<DDI><número>" (o que o formulário do Help Center envia): o DDI vem de
+ *   CODIGOS_PAIS, então números de fora do Brasil mantêm o país certo.
+ * - Sem "+": tratado como Brasil. Só remove "55" quando ele sobra além de
+ *   DDD + número (12 ou 13 dígitos), para não cortar o DDD 55 do RS.
+ * - Zero de discagem no começo ("051…") é descartado.
+ */
+function normalizarTelefone(telefone) {
+  const bruto = String(telefone || "").trim();
+  let digitos = bruto.replace(/\D/g, "");
+  if (!digitos) return null;
+
+  let country = "55";
+  if (bruto.startsWith("+") || bruto.startsWith("00")) {
+    if (bruto.startsWith("00")) digitos = digitos.slice(2);
+    country = "";
+    for (let tamanho = 1; tamanho <= 3 && !country; tamanho++) {
+      const candidato = digitos.slice(0, tamanho);
+      if (CODIGOS_PAIS.has(candidato)) country = candidato;
+    }
+    if (!country) return null;
+    digitos = digitos.slice(country.length);
+  } else if (digitos.length >= 12 && digitos.startsWith("55")) {
+    digitos = digitos.slice(2);
+  }
+
+  if (country === "55") {
+    digitos = digitos.replace(/^0+/, "");
+    // "+55 55 51 99123-4567": DDI digitado de novo depois do "+55".
+    if (digitos.length >= 12 && digitos.startsWith("55")) digitos = digitos.slice(2);
+    return numeroBrasileiroValido(digitos) ? { country, number: digitos } : null;
+  }
+
+  if (country === "1" && digitos.length !== 10) return null;
+  // E.164: no máximo 15 dígitos somando DDI e número.
+  if (digitos.length < 6 || country.length + digitos.length > 15) return null;
+  return { country, number: digitos };
+}
+
 function redactSensitiveText(value) {
   return String(value || "")
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[email]")
@@ -210,6 +285,7 @@ module.exports = {
   validateCPF,
   validatePassport,
   validateIdentityDocument,
+  normalizarTelefone,
   getExternalErrorInfo,
   isTransientError,
   requestMayHaveSucceeded,

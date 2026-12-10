@@ -11,6 +11,7 @@ const {
   maskIdentityDocument,
   validateEmail,
   validateIdentityDocument,
+  normalizarTelefone,
   sendErrorAlert,
   getExternalErrorInfo,
   isTransientError,
@@ -127,7 +128,13 @@ function resumirDocumentoZapSign(doc) {
 }
 
 function hasPhoneForDelivery(phone) {
-  return String(phone || "").replace(/\D/g, "").replace(/^55/, "").length >= 10;
+  return !!normalizarTelefone(phone);
+}
+
+// Telefone preenchido mas inutilizável: o documento sai só por e-mail, e a
+// equipe precisa saber disso para confirmar o número com o cliente.
+function telefoneInformadoInvalido(phone) {
+  return /\d/.test(String(phone || "")) && !hasPhoneForDelivery(phone);
 }
 
 function textoOpcional(value) {
@@ -226,9 +233,12 @@ async function processarZendeskJob(jobRecebido) {
     const avisoDocumento = dadosTicket.documento_valido === false
       ? "\n⚠️ O CPF/passaporte informado parece inválido. Confira o documento antes da assinatura."
       : "";
+    const avisoTelefone = telefoneInformadoInvalido(dadosTicket.phone)
+      ? "\n⚠️ O celular informado não parece válido, então o link não foi enviado por WhatsApp. Confirme o número com o cliente."
+      : "";
 
     await updateTicket(ticket_id, {
-      comment: `📄 Documento enviado para assinatura.\n${linkAssinatura}${avisoDocumento}`,
+      comment: `📄 Documento enviado para assinatura.\n${linkAssinatura}${avisoDocumento}${avisoTelefone}`,
       tagsAdicionar: ["documento_enviado"],
     });
 
