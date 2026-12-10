@@ -48,7 +48,7 @@ Cada ticket recebido vira um arquivo em `JOB_STORAGE_DIR` (padrão `data/zendesk
 | `pending` | Aguardando envio (ou retentativa agendada) | Nada, o worker processa |
 | `document_created` | Documento criado, falta atualizar o ticket | Nada, o worker tenta de novo |
 | `failed` | Erro definitivo antes de criar o documento (ex.: modelo não encontrado) | Corrigir a causa; o próximo disparo do trigger recria o job |
-| `needs_review` | Documento **pode** existir na ZapSign | Conferir na ZapSign (pasta `/zendesk/`, `external_id` `zendesk-<ticket>`); se não existir, apagar o arquivo do job e disparar de novo |
+| `needs_review` | Documento **pode** existir na ZapSign | Conferir na ZapSign (pasta `/zendesk/` ou a do tipo, `external_id` `zendesk-<ticket>`); se não existir, apagar o arquivo do job e disparar de novo |
 
 Obs.: quando `ZAPSIGN_TEMPLATE_ID` está definido, ele tem prioridade sobre o `template_id` enviado pelo Zendesk.
 
@@ -62,6 +62,9 @@ O mesmo middleware envia outros documentos além do contrato. O gatilho do Zende
 | sem `tipo` | `ZAPSIGN_TEMPLATE_ID` (contrato, como sempre foi) |
 | `"tipo": "carta_saude"` | `ZAPSIGN_TEMPLATE_ID_CARTA_SAUDE` |
 | `"tipo": "<outro>"` | `ZAPSIGN_TEMPLATE_ID_<OUTRO>` |
+
+A pasta na ZapSign também pode ser por tipo: `ZAPSIGN_FOLDER_CARTA_SAUDE=/backoffice/` manda a
+carta para a pasta `/backoffice/`. Sem essa variável, o documento vai para `/zendesk/`, como o contrato.
 
 Se o tipo não tiver modelo no Render, o webhook responde 400 e nada é enviado. Ele nunca usa
 o modelo do contrato no lugar. As variáveis do modelo, as tags (`documento_enviado`,
@@ -82,5 +85,4 @@ npm test
 - [Documentação API ZapSign](https://docs.zapsign.com.br/)
 - [Sandbox ZapSign](https://sandbox.app.zapsign.com.br/)
 - [Zendesk API](https://developer.zendesk.com/api-reference/)
-
 

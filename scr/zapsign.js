@@ -1,5 +1,5 @@
 const axios = require('axios');
-const { config, modeloDoTipo } = require('./config');
+const { config, modeloDoTipo, pastaDoTipo } = require('./config');
 const { auditLog, getExternalErrorInfo, validateCPF, normalizarTelefone } = require('./utils');
 
 const zapsignApi = axios.create({
@@ -146,7 +146,7 @@ async function criarDocumentoViaModelo(params) {
     send_automatic_email: !!email,
     send_automatic_whatsapp: sendAutomaticWhatsapp,
     external_id: `zendesk-${ticketId}`,
-    folder_path: '/zendesk/',
+    folder_path: pastaDoTipo(tipo),
     lang: 'pt-br',
     custom_message: sendAutomaticWhatsapp
       ? `Olá ${nome}, segue o documento referente ao chamado #${ticketId} para sua assinatura. Atenciosamente, Equipe de Suporte`

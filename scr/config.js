@@ -47,6 +47,29 @@ function lerModelosPorTipo(env = process.env) {
   return modelos;
 }
 
+// Pasta da ZapSign por tipo: ZAPSIGN_FOLDER_CARTA_SAUDE=/backoffice/.
+// Sem variável, o documento vai para a pasta padrão (/zendesk/).
+const PREFIXO_PASTA_POR_TIPO = "ZAPSIGN_FOLDER_";
+const PASTA_PADRAO = "/zendesk/";
+
+function normalizarPasta(valor) {
+  const partes = String(valor || "").split("/").map((p) => p.trim()).filter(Boolean);
+  if (partes.length === 0) return "";
+  if (!partes.every((p) => /^[\p{L}\p{N} _.-]{1,60}$/u.test(p) && p !== "." && p !== "..")) return "";
+  return `/${partes.join("/")}/`;
+}
+
+function lerPastasPorTipo(env = process.env) {
+  const pastas = new Map();
+  for (const [key, value] of Object.entries(env)) {
+    if (!key.startsWith(PREFIXO_PASTA_POR_TIPO)) continue;
+    const tipo = key.slice(PREFIXO_PASTA_POR_TIPO.length).toLowerCase();
+    const pasta = normalizarPasta(value);
+    if (TIPO_VALIDO.test(tipo) && pasta) pastas.set(tipo, pasta);
+  }
+  return pastas;
+}
+
 const config = {
   zapsign: {
     apiToken: process.env.ZAPSIGN_API_TOKEN,
@@ -54,6 +77,7 @@ const config = {
     baseUrl: process.env.ZAPSIGN_BASE_URL || "https://api.zapsign.com.br/api/v1",
     templateId: process.env.ZAPSIGN_TEMPLATE_ID || "",
     modelosPorTipo: lerModelosPorTipo(),
+    pastasPorTipo: lerPastasPorTipo(),
     pdfUrl: process.env.ZAPSIGN_PDF_URL || "",
     sendAutomaticWhatsapp: parseBooleanEnv("ZAPSIGN_SEND_AUTOMATIC_WHATSAPP", true),
   },
@@ -86,4 +110,17 @@ function modeloDoTipo(tipo) {
   return config.zapsign.modelosPorTipo.get(tipo) || "";
 }
 
-module.exports = { config, lerModelosPorTipo, normalizarTipo, modeloDoTipo };
+function pastaDoTipo(tipo) {
+  if (typeof tipo !== "string" || !tipo) return PASTA_PADRAO;
+  return config.zapsign.pastasPorTipo.get(tipo) || PASTA_PADRAO;
+}
+
+module.exports = {
+  config,
+  lerModelosPorTipo,
+  lerPastasPorTipo,
+  normalizarPasta,
+  normalizarTipo,
+  modeloDoTipo,
+  pastaDoTipo,
+};

@@ -1,6 +1,6 @@
 {
   "name": "zxz-middleware",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Middleware de integração Zendesk → ZapSign",
   "main": "scr/index.js",
   "scripts": {

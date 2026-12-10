@@ -2,6 +2,7 @@ require("./setup-env");
 // Antes de carregar o config: contrato padrão + um modelo por tipo
 process.env.ZAPSIGN_TEMPLATE_ID = "modelo-contrato";
 process.env.ZAPSIGN_TEMPLATE_ID_CARTA_SAUDE = "modelo-carta";
+process.env.ZAPSIGN_FOLDER_CARTA_SAUDE = "backoffice";
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -23,7 +24,7 @@ axios.defaults.adapter = async (requestConfig) => {
   return { data: { token: "doc", signers: [] }, status: 200, statusText: "OK", headers: {}, config: requestConfig };
 };
 
-const { lerModelosPorTipo, normalizarTipo, modeloDoTipo } = require("../scr/config");
+const { lerModelosPorTipo, normalizarTipo, modeloDoTipo, normalizarPasta, pastaDoTipo } = require("../scr/config");
 const { criarDocumento } = require("../scr/zapsign");
 
 const dados = {
@@ -112,4 +113,24 @@ test("recusa 400 por WhatsApp tenta de novo só por e-mail", async () => {
   assert.equal(enviados[0].body.send_automatic_whatsapp, true);
   assert.equal(enviados[1].body.send_automatic_whatsapp, false);
   assert.equal(enviados[1].body.send_automatic_email, true);
+});
+
+test("pasta da ZapSign: carta no backoffice, contrato no /zendesk/", async () => {
+  assert.equal(pastaDoTipo("carta_saude"), "/backoffice/");
+  assert.equal(pastaDoTipo(""), "/zendesk/");
+  assert.equal(pastaDoTipo("constructor"), "/zendesk/");
+
+  enviados.length = 0;
+  await criarDocumento({ ...dados, tipo: "carta_saude" });
+  await criarDocumento({ ...dados });
+  assert.equal(enviados[0].body.folder_path, "/backoffice/");
+  assert.equal(enviados[1].body.folder_path, "/zendesk/");
+});
+
+test("normaliza o nome da pasta", () => {
+  assert.equal(normalizarPasta("backoffice"), "/backoffice/");
+  assert.equal(normalizarPasta(" /Backoffice/Cartas "), "/Backoffice/Cartas/");
+  assert.equal(normalizarPasta("Solicitações"), "/Solicitações/");
+  assert.equal(normalizarPasta("../x"), "");
+  assert.equal(normalizarPasta(""), "");
 });
