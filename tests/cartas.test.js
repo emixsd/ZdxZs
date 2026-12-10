@@ -96,8 +96,8 @@ async function esperar(condicao, ms = 3000) {
 const b64 = (lista) => Buffer.from(JSON.stringify(lista), "utf8").toString("base64");
 
 const DUAS_CARTAS = [
-  { viajante: "João Silva", cpf: "529.982.247-25", assinante: "João Silva", email: "joao@example.com", responsavel: false },
-  { viajante: "Ana Silva", cpf: "111.444.777-35", assinante: "Márcia Silva", email: "marcia@example.com", responsavel: true,
+  { viajante: "João Silva", cpf: "529.982.247-25", assinante: "João Silva", email: "joao@example.com", telefone: "+351 912 345 678", responsavel: false },
+  { viajante: "Ana Silva", cpf: "111.444.777-35", assinante: "Márcia Silva", email: "marcia@example.com", telefone: "(11) 91234-5678", responsavel: true,
     variaveis: { "PAIS": "Portugal", "QUEM VIAJA": "Ana Silva está", "NOME COMPLETO": "outro nome", "pais": "x", "DATA": "01/01/2000" } },
 ];
 
@@ -134,6 +134,12 @@ test("assinantes inválido é recusado com o motivo", () => {
   assert.equal(semEmail.assinantes, null);
   assert.match(semEmail.erros.join(), /carta 1: email/);
   assert.match(lerAssinantes(b64(Array(11).fill(DUAS_CARTAS[0]))).erros[0], /mais de 10/);
+});
+
+test("celular inválido é ignorado e a carta segue só por email", () => {
+  const { assinantes, erros } = lerAssinantes(b64([{ viajante: "João", cpf: "1", email: "joao@example.com", telefone: "123" }]));
+  assert.deepEqual(erros, []);
+  assert.equal(assinantes[0].telefone, "");
 });
 
 test("external_id com e sem número da carta", () => {
@@ -178,6 +184,11 @@ test("duas cartas: cria um documento por viajante e conta as assinaturas", async
   assert.equal(variavel(c2, "CPF"), "111.444.777-35");
   assert.equal(variavel(c2, "RESPONSAVEL"), "Márcia Silva");
   assert.equal(variavel(c1, "RESPONSAVEL"), "");
+  // Celular de quem assina: de fora com DDI, e do Brasil sem DDI
+  assert.equal(c1.signer_phone_country, "351");
+  assert.equal(c1.signer_phone_number, "912345678");
+  assert.equal(c2.signer_phone_country, "55");
+  assert.equal(c2.signer_phone_number, "11912345678");
   assert.match(c2.custom_message, /documento de Ana Silva/);
   // Variáveis do formulário entram no modelo, sem passar por cima das do middleware
   assert.equal(variavel(c2, "PAIS"), "Portugal");

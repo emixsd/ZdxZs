@@ -81,8 +81,12 @@ quebras de linha, então o placeholder do Zendesk não quebra o corpo do webhook
 
 ```json
 [{ "viajante": "Ana Silva", "cpf": "111.444.777-35", "assinante": "Márcia Silva",
-   "email": "marcia@…", "responsavel": true }]
+   "email": "marcia@…", "telefone": "+351 912 345 678", "responsavel": true }]
 ```
+
+`telefone` (1.5.1) é o celular de quem assina: com `+DDI` se for de fora, sem DDI se for
+do Brasil. Vai para a ZapSign junto com o email (e WhatsApp, se `ZAPSIGN_SEND_AUTOMATIC_WHATSAPP`
+estiver ligado). Número inválido é ignorado e a carta segue só por email.
 
 O gatilho manda só isto (o formulário preenche o campo do ticket):
 

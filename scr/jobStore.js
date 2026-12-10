@@ -31,6 +31,7 @@ function mascararPayloadFinalizado(payload) {
       ...a,
       cpf: a.cpf ? maskIdentityDocument(a.cpf) : a.cpf,
       email: a.email ? maskEmail(a.email) : a.email,
+      telefone: a.telefone ? String(a.telefone).replace(/\d(?=\d{4})/g, "*") : a.telefone,
     }));
   }
   return masked;

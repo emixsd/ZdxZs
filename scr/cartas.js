@@ -8,7 +8,7 @@
 // campo de ticket "Carta de saúde · assinantes", que o formulário preenche com
 // um JSON em base64 (base64 não tem aspas nem quebras de linha, então o
 // placeholder do Zendesk não quebra o JSON do webhook):
-//   [{ "viajante", "cpf", "assinante", "email", "responsavel": true|false,
+//   [{ "viajante", "cpf", "assinante", "email", "telefone", "responsavel": true|false,
 //      "variaveis": { "PAIS": "Portugal", "DATA DE CHEGADA": "01/10/2026", ... } }]
 // "variaveis" preenche o resto do modelo da carta ({{PAIS}} etc.). Não substitui
 // as variáveis que o middleware já preenche (NOME COMPLETO, CPF, DATA...).
@@ -19,7 +19,7 @@
 // gatilhos de liberação não mudam). Uma recusa marca "carta_<n>_recusada" e
 // "documento_recusado".
 
-const { validateEmail } = require("./utils");
+const { validateEmail, normalizarTelefone } = require("./utils");
 
 const MAX_ASSINANTES = 10;
 const MAX_BASE64 = 20000;
@@ -76,6 +76,8 @@ function lerAssinantes(valor) {
       cpf: texto(item?.cpf, 40),
       assinante: texto(item?.assinante) || texto(item?.viajante),
       email: texto(item?.email, 254),
+      // Celular de quem assina (com DDI se for de fora). Inválido: fica só o email.
+      telefone: normalizarTelefone(texto(item?.telefone, 30)) ? texto(item?.telefone, 30) : "",
       responsavel: item?.responsavel === true,
       variaveis: lerVariaveis(item?.variaveis),
     };
@@ -140,7 +142,7 @@ function dadosDaCarta(base, assinante, parte, total) {
     email: assinante.email,
     cpf: assinante.cpf,
     documento: assinante.cpf,
-    phone: "",
+    phone: assinante.telefone || "",
     viajante: assinante.viajante,
     responsavel: assinante.responsavel ? assinante.assinante : "",
     variaveis: assinante.variaveis || {},
