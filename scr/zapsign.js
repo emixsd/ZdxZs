@@ -1,6 +1,7 @@
 const axios = require('axios');
 const { config, modeloDoTipo, pastaDoTipo } = require('./config');
 const { auditLog, getExternalErrorInfo, validateCPF, normalizarTelefone } = require('./utils');
+const { externalIdDoDocumento } = require('./cartas');
 
 const zapsignApi = axios.create({
   baseURL: config.zapsign.baseUrl,
@@ -115,6 +116,10 @@ async function criarDocumentoViaModelo(params) {
   const documento = params.cpf || params.documento || params.passaporte || '';
   const ticketId = params.ticket_id || params.ticketId || '';
   const tipo = params.tipo || '';
+  // Carta assinada pelo responsável legal: modelo próprio (ZAPSIGN_TEMPLATE_ID_<TIPO>_RESPONSAVEL),
+  // com o texto na 3ª pessoa. Nunca cai no modelo do próprio viajante.
+  const responsavel = (params.responsavel || '').trim();
+  const tipoModelo = tipo && responsavel ? `${tipo}_responsavel` : tipo;
   // Com "tipo", o modelo é só o ZAPSIGN_TEMPLATE_ID_<TIPO> — nunca cai no contrato.
   // Sem "tipo", o do Render ganha do template_id do Zendesk (evita um token
   // antigo do sandbox ainda enviado pelo gatilho).
@@ -122,9 +127,9 @@ async function criarDocumentoViaModelo(params) {
   let templateId;
   if (tipo) {
     templateSource = 'tipo';
-    templateId = modeloDoTipo(tipo);
+    templateId = modeloDoTipo(tipoModelo);
     if (!templateId) {
-      throw new Error(`Nenhum modelo configurado para o tipo "${tipo}" (ZAPSIGN_TEMPLATE_ID_${tipo.toUpperCase()}).`);
+      throw new Error(`Nenhum modelo configurado para o tipo "${tipoModelo}" (ZAPSIGN_TEMPLATE_ID_${tipoModelo.toUpperCase()}).`);
     }
   } else {
     templateSource = config.zapsign.templateId ? 'env' : 'request';
@@ -133,6 +138,9 @@ async function criarDocumentoViaModelo(params) {
   const organizacao = params.organizacao || '';
   const assunto = params.assunto || '';
   const valor = params.valor || '';
+  // Carta de um viajante assinada por outra pessoa (responsável legal):
+  // o modelo mostra o viajante, a ZapSign manda para quem assina.
+  const viajante = (params.viajante || '').trim() || nome;
 
   const fone = telefoneDoSignatario(telefone);
   const sendAutomaticWhatsapp = config.zapsign.sendAutomaticWhatsapp && fone.valido;
@@ -145,21 +153,25 @@ async function criarDocumentoViaModelo(params) {
     signer_phone_number: fone.number,
     send_automatic_email: !!email,
     send_automatic_whatsapp: sendAutomaticWhatsapp,
-    external_id: `zendesk-${ticketId}`,
+    external_id: externalIdDoDocumento(ticketId, params.parte, params.total),
     folder_path: pastaDoTipo(tipo),
     lang: 'pt-br',
     custom_message: sendAutomaticWhatsapp
-      ? `Olá ${nome}, segue o documento referente ao chamado #${ticketId} para sua assinatura. Atenciosamente, Equipe de Suporte`
-      : `Olá ${nome},\nSegue o documento referente ao chamado #${ticketId} para sua assinatura.\nAtenciosamente, Equipe de Suporte`,
+      ? `Olá ${nome}, segue o documento${responsavel ? ` de ${viajante}` : ''} referente ao chamado #${ticketId} para sua assinatura. Atenciosamente, Equipe de Suporte`
+      : `Olá ${nome},\nSegue o documento${responsavel ? ` de ${viajante}` : ''} referente ao chamado #${ticketId} para sua assinatura.\nAtenciosamente, Equipe de Suporte`,
     data: criarCamposModelo([
-      { variaveis: ['NOME COMPLETO', 'NAME', 'CLIENTE'], valor: nome },
+      { variaveis: ['NOME COMPLETO', 'NAME', 'CLIENTE', 'VIAJANTE'], valor: viajante },
+      { variaveis: ['RESPONSAVEL', 'RESPONSÁVEL', 'RESPONSAVEL LEGAL', 'RESPONSÁVEL LEGAL'], valor: responsavel },
+      { variaveis: ['ASSINANTE', 'NOME DE QUEM ASSINA'], valor: nome },
       { variaveis: ['CPF', 'PASSAPORTE', 'DOCUMENTO', 'NUMERO DO CPF', 'NUMERO DO DOCUMENTO'], valor: documento },
       { variaveis: ['EMAIL', 'E-MAIL', 'EMAIL DO CLIENTE'], valor: email },
-      { variaveis: ['NUMERO_TICKET', 'NUMERO DO TICKET', 'NÚMERO DO TICKET', 'TICKET'], valor: String(ticketId) },
-      { variaveis: ['DATA'], valor: new Date().toLocaleDateString('pt-BR') },
+      { variaveis: ['NUMERO_TICKET', 'NUMERO TICKET', 'NUMERO DO TICKET', 'NÚMERO DO TICKET', 'TICKET'], valor: String(ticketId) },
+      { variaveis: ['DATA'], valor: new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) },
       { variaveis: ['ORGANIZACAO', 'ORGANIZAÇÃO'], valor: organizacao },
       { variaveis: ['ASSUNTO'], valor: assunto },
       { variaveis: ['VALOR', 'VALOR DO CONTRATO'], valor },
+      // Resto do modelo da carta (vem do formulário). As de cima têm prioridade.
+      ...Object.entries(params.variaveis || {}).map(([nome, v]) => ({ variaveis: [nome], valor: v })),
     ]),
   };
 

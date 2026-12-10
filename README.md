@@ -72,6 +72,40 @@ o modelo do contrato no lugar. As variáveis do modelo, as tags (`documento_envi
 tipos. Por isso, um mesmo ticket recebe um documento só. Para separar os fluxos no
 Zendesk, use a tag que disparou o gatilho (ex.: `enviar_carta_saude`).
 
+## Várias cartas no mesmo ticket (1.5.0)
+
+A Central de Solicitações pede uma carta de saúde por viajante. Se o viajante for menor de
+idade ou curatelado, quem assina é o responsável legal. Para isso o webhook pode mandar
+`assinantes`: a lista de quem assina, em **base64** de um JSON (base64 não tem aspas nem
+quebras de linha, então o placeholder do Zendesk não quebra o corpo do webhook).
+
+```json
+[{ "viajante": "Ana Silva", "cpf": "111.444.777-35", "assinante": "Márcia Silva",
+   "email": "marcia@…", "responsavel": true }]
+```
+
+O gatilho manda só isto (o formulário preenche o campo do ticket):
+
+```json
+{ "ticket_id": "{{ticket.id}}", "tipo": "carta_saude", "assinantes": "{{ticket.ticket_field_<ID>}}" }
+```
+
+- Um documento por pessoa, com `external_id` `zendesk-<ticket>-<n>de<total>`. No modelo,
+  `{{NOME COMPLETO}}` e `{{CPF}}` são do **viajante**. `{{RESPONSAVEL}}` tem o nome do
+  responsável legal (vazio quando é o próprio viajante), e `{{ASSINANTE}}` tem quem assina.
+- A nota interna lista as cartas com o link de cada uma. O ticket ganha `documento_enviado`
+  quando todas foram criadas.
+- Cada carta assinada: nota com o PDF e a tag `carta_<n>_assinada`. Quando **todas** estão
+  assinadas, entra `documento_assinado` e sai `documento_enviado`. Os gatilhos de
+  liberação continuam olhando só essa tag.
+- Carta recusada: `carta_<n>_recusada` + `documento_recusado`, com o motivo na nota.
+- Se a criação da 2ª carta falhar, as já criadas ficam guardadas no job e não são recriadas.
+- Carta com `"responsavel": true` usa o modelo `ZAPSIGN_TEMPLATE_ID_<TIPO>_RESPONSAVEL` (texto na
+  3ª pessoa). Sem esse modelo, o webhook responde 400: nunca usa o modelo do próprio viajante.
+- Cada item pode trazer `variaveis` (ex.: `{"PAIS": "Portugal"}`), que preenchem o resto do modelo.
+  Nomes só em maiúsculas sem acento; não substituem `NOME COMPLETO`, `CPF`, `DATA` etc.
+- Sem `assinantes`, tudo funciona como antes (`name`, `email`, `cpf`, um documento).
+
 ## Testes
 
 ```

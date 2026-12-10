@@ -53,11 +53,20 @@ async function buscarTagsDoTicketObrigatorio(ticketId) {
  * - a leitura das tags é obrigatória (nunca grava a partir de uma lista vazia por erro);
  * - `safe_update` + `updated_stamp` fazem o Zendesk recusar (409) se o ticket
  *   mudou entre a leitura e a gravação — nesse caso relê e tenta de novo.
+ *
+ * `decidir(tagsAtuais)` (opcional): calcula comentário e tags a partir das tags
+ * lidas em cada tentativa. Devolve null para não gravar nada. Usado quando a
+ * decisão depende do estado do ticket (ex.: "todas as cartas assinadas").
  */
-async function atualizarTicket(ticketId, { comment = '', tagsAdicionar = [], tagsRemover = [], uploads = [] }) {
+async function atualizarTicket(ticketId, opcoes) {
+  const { uploads = [], decidir = null } = opcoes;
   for (let tentativa = 1; ; tentativa++) {
     const ticket = await buscarTicket(ticketId);
     const tagsAtuais = ticket.tags || [];
+
+    const decisao = decidir ? decidir(tagsAtuais) : opcoes;
+    if (!decisao) return null;
+    const { comment = '', tagsAdicionar = [], tagsRemover = [] } = decisao;
 
     const tagsFinal = tagsAtuais.filter((tag) => !tagsRemover.includes(tag));
     for (const tag of tagsAdicionar) {

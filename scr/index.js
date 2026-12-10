@@ -6,6 +6,14 @@ const { config, normalizarTipo, modeloDoTipo } = require("./config");
 const { createDocument, baixarArquivoAssinado } = require("./zapsign");
 const { updateTicket, uploadAttachment, buscarTagsDoTicketObrigatorio } = require("./zendesk");
 const {
+  lerAssinantes,
+  lerExternalId,
+  dadosDaCarta,
+  tagAssinada,
+  tagRecusada,
+  tagsAposAssinatura,
+} = require("./cartas");
+const {
   auditLog,
   maskEmail,
   maskIdentityDocument,
@@ -24,6 +32,7 @@ const {
   agendarRetentativa,
   marcarCriacaoDocumentoIniciada,
   marcarDocumentoCriado,
+  marcarCartaCriada,
   marcarJobFalhou,
   marcarJobRevisao,
   removerJobZendesk,
@@ -177,6 +186,11 @@ async function processarZendeskJob(jobRecebido) {
 
     const dadosTicket = job.payload || {};
     docState = job.zapsign_doc || null;
+    // Várias cartas (uma por assinante) ou um documento só (fluxo original)
+    const assinantes = Array.isArray(dadosTicket.assinantes) && dadosTicket.assinantes.length
+      ? dadosTicket.assinantes
+      : null;
+    let cartas = Array.isArray(job.cartas) ? [...job.cartas] : [];
 
     if (job.status === "creating") {
       // Só acontece se o processo caiu no meio da chamada à ZapSign
@@ -198,7 +212,8 @@ async function processarZendeskJob(jobRecebido) {
       auditLog("INFO", "job_resumed_after_document_created", { ticket_id });
     } else if (job.status === "pending") {
       const tagsAtuais = await buscarTagsDoTicketObrigatorio(ticket_id);
-      const tagBloqueio = encontrarTagBloqueio(tagsAtuais);
+      // Com cartas já criadas, o job está só continuando de onde parou
+      const tagBloqueio = cartas.length === 0 ? encontrarTagBloqueio(tagsAtuais) : "";
 
       if (tagBloqueio) {
         auditLog("INFO", "document_creation_skipped_by_tag", {
@@ -209,36 +224,60 @@ async function processarZendeskJob(jobRecebido) {
         return;
       }
 
-      await marcarCriacaoDocumentoIniciada(ticket_id);
-      etapa = "criando";
-      const doc = await createDocument(dadosTicket);
-      etapa = "criado";
-      docState = resumirDocumentoZapSign(doc);
-      await marcarDocumentoCriado(ticket_id, docState);
+      if (assinantes) {
+        // Uma carta por vez; o job guarda as que já existem, então uma falha
+        // na 2ª não recria a 1ª.
+        const total = assinantes.length;
+        for (let i = cartas.length; i < total; i++) {
+          const parte = i + 1;
+          await marcarCriacaoDocumentoIniciada(ticket_id, parte);
+          etapa = "criando";
+          const doc = await createDocument(dadosDaCarta(dadosTicket, assinantes[i], parte, total));
+          cartas.push({ ...resumirDocumentoZapSign(doc), parte });
+          await marcarCartaCriada(ticket_id, cartas, cartas.length === total);
+          etapa = cartas.length === total ? "criado" : "inicio";
+          auditLog("INFO", "document_created", {
+            ticket_id,
+            tipo: dadosTicket.tipo || "contrato_padrao",
+            parte,
+            total,
+            email: mascararEmailOpcional(assinantes[i].email),
+          });
+        }
+      } else {
+        await marcarCriacaoDocumentoIniciada(ticket_id);
+        etapa = "criando";
+        const doc = await createDocument(dadosTicket);
+        etapa = "criado";
+        docState = resumirDocumentoZapSign(doc);
+        await marcarDocumentoCriado(ticket_id, docState);
 
-      auditLog("INFO", "document_created", {
-        ticket_id,
-        tipo: dadosTicket.tipo || "contrato_padrao",
-        email: mascararEmailOpcional(dadosTicket.email),
-      });
-      if (Array.isArray(doc.answers)) {
-        auditLog("INFO", "template_variables_filled", {
+        auditLog("INFO", "document_created", {
           ticket_id,
-          variables: doc.answers.map((answer) => ({
-            variable: answer.variable,
-            value_present: String(answer.value || "").trim().length > 0,
-            value_length: String(answer.value || "").length,
-          })),
+          tipo: dadosTicket.tipo || "contrato_padrao",
+          email: mascararEmailOpcional(dadosTicket.email),
         });
+        if (Array.isArray(doc.answers)) {
+          auditLog("INFO", "template_variables_filled", {
+            ticket_id,
+            variables: doc.answers.map((answer) => ({
+              variable: answer.variable,
+              value_present: String(answer.value || "").trim().length > 0,
+              value_length: String(answer.value || "").length,
+            })),
+          });
+        }
       }
     } else {
       // failed / needs_review: nada a fazer automaticamente
       return;
     }
 
-    const linkAssinatura = docState?.sign_url
-      ? `🔗 Link: ${docState.sign_url}`
-      : "🔗 Link de assinatura disponível no painel da ZapSign.";
+    const linkAssinatura = assinantes
+      ? textoDasCartas(assinantes, cartas)
+      : docState?.sign_url
+        ? `🔗 Link: ${docState.sign_url}`
+        : "🔗 Link de assinatura disponível no painel da ZapSign.";
     const avisoDocumento = dadosTicket.documento_valido === false
       ? "\n⚠️ O CPF/passaporte informado parece inválido. Confira o documento antes da assinatura."
       : "";
@@ -247,7 +286,7 @@ async function processarZendeskJob(jobRecebido) {
       : "";
 
     await updateTicket(ticket_id, {
-      comment: `📄 Documento enviado para assinatura${dadosTicket.tipo ? ` (${dadosTicket.tipo})` : ""}.\n${linkAssinatura}${avisoDocumento}${avisoTelefone}`,
+      comment: `📄 ${assinantes && assinantes.length > 1 ? `${assinantes.length} documentos enviados` : "Documento enviado"} para assinatura${dadosTicket.tipo ? ` (${dadosTicket.tipo})` : ""}.\n${linkAssinatura}${avisoDocumento}${avisoTelefone}`,
       tagsAdicionar: ["documento_enviado"],
     });
 
@@ -258,6 +297,19 @@ async function processarZendeskJob(jobRecebido) {
   } finally {
     processando.delete(ticket_id);
   }
+}
+
+// Uma linha por carta: de quem é, quem assina e o link.
+function textoDasCartas(assinantes, cartas) {
+  const total = assinantes.length;
+  return cartas.map((carta) => {
+    const a = assinantes[carta.parte - 1] || {};
+    const quem = a.responsavel
+      ? `assina o responsável legal ${a.assinante} (${a.email})`
+      : `assina o próprio viajante (${a.email})`;
+    const link = carta.sign_url ? carta.sign_url : "link no painel da ZapSign";
+    return `${carta.parte}/${total} · ${a.viajante}: ${quem}\n🔗 ${link}`;
+  }).join("\n");
 }
 
 async function tratarFalhaDoJob({ ticket_id, job, etapa, docState, err }) {
@@ -370,12 +422,16 @@ app.post("/webhook/zendesk", webhookLimiter, validateWebhookSecret, async (req, 
 
     const body = req.body || {};
     const ticket_id = String(body.ticket_id ?? "").trim();
-    const name = textoOpcional(body.name);
-    const email = textoOpcional(body.email);
+    // Várias cartas: a lista vem em "assinantes" (base64, ver cartas.js).
+    // Os campos soltos (name/email/cpf) passam a ser os da 1ª pessoa.
+    const { assinantes, erros: errosAssinantes } = lerAssinantes(body.assinantes);
+    const primeiro = assinantes ? assinantes[0] : null;
+    const name = primeiro ? primeiro.assinante : textoOpcional(body.name);
+    const email = primeiro ? primeiro.email : textoOpcional(body.email);
     const phone = textoOpcional(body.phone);
     const template_id = textoOpcional(body.template_id);
     const valor = textoOpcional(body.valor);
-    const documentoIdentificacao = textoOpcional(body.cpf || body.documento || body.passaporte);
+    const documentoIdentificacao = primeiro ? primeiro.cpf : textoOpcional(body.cpf || body.documento || body.passaporte);
     // Sem "tipo" = contrato padrão (fluxo original). Com "tipo" = modelo próprio.
     const tipo = normalizarTipo(body.tipo);
 
@@ -392,7 +448,7 @@ app.post("/webhook/zendesk", webhookLimiter, validateWebhookSecret, async (req, 
     }
 
     // 2. Validação de entrada
-    const errors = [];
+    const errors = [...errosAssinantes];
     // Apenas dígitos — o ticket_id é interpolado em URLs da API Zendesk
     if (!/^\d+$/.test(ticket_id)) errors.push("ticket_id inválido");
     if (!name || name.length < 2) errors.push("name inválido");
@@ -405,6 +461,10 @@ app.post("/webhook/zendesk", webhookLimiter, validateWebhookSecret, async (req, 
       // Nunca cair no modelo do contrato quando o tipo pedido não tem modelo
       if (!modeloDoTipo(tipo)) {
         errors.push(`tipo "${tipo}" sem modelo configurado (ZAPSIGN_TEMPLATE_ID_${tipo.toUpperCase()})`);
+      }
+      // Carta assinada pelo responsável legal usa o modelo dele
+      if (assinantes && assinantes.some((a) => a.responsavel) && !modeloDoTipo(`${tipo}_responsavel`)) {
+        errors.push(`assinatura por responsável legal sem modelo (ZAPSIGN_TEMPLATE_ID_${tipo.toUpperCase()}_RESPONSAVEL)`);
       }
     } else if (!template_id && !config.zapsign.templateId && !config.zapsign.pdfUrl) {
       errors.push("template_id e obrigatorio quando ZAPSIGN_TEMPLATE_ID ou ZAPSIGN_PDF_URL nao estiver configurado");
@@ -443,6 +503,7 @@ app.post("/webhook/zendesk", webhookLimiter, validateWebhookSecret, async (req, 
       valor,
       documento_valido: documentoValido,
     };
+    if (assinantes) dadosTicket.assinantes = assinantes;
 
     let job;
     try {
@@ -473,9 +534,34 @@ app.post("/webhook/zendesk", webhookLimiter, validateWebhookSecret, async (req, 
 });
 
 // ─── Rota: Webhook ZapSign ───────────────────────────────────────────────────
-async function processarDocumentoAssinado({ ticket_id, doc, signer_email }) {
+// Uma carta de várias (parte/total > 0): marca "carta_<n>_assinada" e só põe
+// "documento_assinado" quando todas estiverem assinadas.
+function decisaoAssinatura({ parte, total, signer_email, pdfMessage }) {
+  if (!parte) {
+    return () => ({
+      comment: `✅ Documento assinado por ${signer_email}.${pdfMessage}`,
+      tagsAdicionar: ["documento_assinado"],
+      tagsRemover: ["documento_enviado"],
+    });
+  }
+  return (tagsAtuais) => {
+    if (tagsAtuais.includes(tagAssinada(parte))) return null;
+    const d = tagsAposAssinatura(tagsAtuais, parte, total);
+    const situacao = d.todas
+      ? "Todas as cartas estão assinadas."
+      : `${d.assinadas} de ${total} cartas assinadas.`;
+    return {
+      comment: `✅ Carta ${parte} de ${total} assinada por ${signer_email}. ${situacao}${pdfMessage}`,
+      tagsAdicionar: d.tagsAdicionar,
+      tagsRemover: d.tagsRemover,
+    };
+  };
+}
+
+async function processarDocumentoAssinado({ ticket_id, doc, signer_email, parte = 0, total = 0 }) {
   const tagsAtuais = await buscarTagsDoTicketObrigatorio(ticket_id);
-  if (tagsAtuais.includes("documento_assinado")) {
+  const tagJaFeita = parte ? tagAssinada(parte) : "documento_assinado";
+  if (tagsAtuais.includes(tagJaFeita)) {
     auditLog("INFO", "zapsign_webhook_duplicate_ignored", { ticket_id, event_type: "signed" });
     return;
   }
@@ -491,7 +577,9 @@ async function processarDocumentoAssinado({ ticket_id, doc, signer_email }) {
 
     if (signedFile) {
       signedFileUrl = signedFile.url;
-      const filename = `documento-assinado-ticket-${ticket_id}.pdf`;
+      const filename = parte
+        ? `carta-${parte}-de-${total}-assinada-ticket-${ticket_id}.pdf`
+        : `documento-assinado-ticket-${ticket_id}.pdf`;
       const uploadToken = await uploadAttachment(filename, signedFile.buffer, "application/pdf");
 
       if (uploadToken) {
@@ -513,13 +601,9 @@ async function processarDocumentoAssinado({ ticket_id, doc, signer_email }) {
     });
   }
 
-  const signedComment = `✅ Documento assinado por ${signer_email}.${pdfMessage}`;
-
   try {
     await updateTicket(ticket_id, {
-      comment: signedComment,
-      tagsAdicionar: ["documento_assinado"],
-      tagsRemover: ["documento_enviado"],
+      decidir: decisaoAssinatura({ parte, total, signer_email, pdfMessage }),
       uploads,
     });
   } catch (ticketErr) {
@@ -538,25 +622,25 @@ async function processarDocumentoAssinado({ ticket_id, doc, signer_email }) {
       : "\nNao consegui anexar o PDF automaticamente no Zendesk.";
 
     await updateTicket(ticket_id, {
-      comment: `✅ Documento assinado por ${signer_email}.${fallbackPdfMessage}`,
-      tagsAdicionar: ["documento_assinado"],
-      tagsRemover: ["documento_enviado"],
+      decidir: decisaoAssinatura({ parte, total, signer_email, pdfMessage: fallbackPdfMessage }),
     });
   }
 
   auditLog("INFO", "ticket_updated_signed", { ticket_id, signer_email: mascararEmailOpcional(signer_email) });
 }
 
-async function processarDocumentoRecusado({ ticket_id, signer_email, motivo }) {
+async function processarDocumentoRecusado({ ticket_id, signer_email, motivo, parte = 0, total = 0 }) {
   const tagsAtuais = await buscarTagsDoTicketObrigatorio(ticket_id);
-  if (tagsAtuais.includes("documento_recusado")) {
+  const tagJaFeita = parte ? tagRecusada(parte) : "documento_recusado";
+  if (tagsAtuais.includes(tagJaFeita)) {
     auditLog("INFO", "zapsign_webhook_duplicate_ignored", { ticket_id, event_type: "refused" });
     return;
   }
 
+  const qual = parte ? `Carta ${parte} de ${total}` : "Documento";
   await updateTicket(ticket_id, {
-    comment: `❌ Documento recusado por ${signer_email}.${motivo ? `\n📝 Motivo: ${motivo}` : ""}`,
-    tagsAdicionar: ["documento_recusado"],
+    comment: `❌ ${qual} recusad${parte ? "a" : "o"} por ${signer_email}.${motivo ? `\n📝 Motivo: ${motivo}` : ""}`,
+    tagsAdicionar: parte ? [tagRecusada(parte), "documento_recusado"] : ["documento_recusado"],
     tagsRemover: ["documento_enviado"],
   });
   auditLog("INFO", "ticket_updated_refused", { ticket_id, signer_email: mascararEmailOpcional(signer_email) });
@@ -579,11 +663,13 @@ async function processarEventoZapSign(evento) {
   webhooksZapSignEmAndamento++;
 
   const { ticket_id, tipo, signer_email } = evento;
+  const parte = Number(evento.parte) || 0;
+  const total = Number(evento.total) || 0;
   try {
     if (tipo === "signed") {
-      await processarDocumentoAssinado({ ticket_id, doc: { token: evento.doc_token }, signer_email });
+      await processarDocumentoAssinado({ ticket_id, doc: { token: evento.doc_token }, signer_email, parte, total });
     } else {
-      await processarDocumentoRecusado({ ticket_id, signer_email, motivo: evento.motivo });
+      await processarDocumentoRecusado({ ticket_id, signer_email, motivo: evento.motivo, parte, total });
     }
     await removerEventoZapSign(evento.id);
   } catch (err) {
@@ -656,10 +742,11 @@ app.post("/webhook/zapsign", webhookLimiter, validateZapSignSecret, async (req, 
 
     // Extrair ticket_id do external_id (formato obrigatório: "zendesk-12345").
     // Documentos criados fora deste middleware nunca alteram tickets.
-    const externalId = String(doc.external_id || "");
-    const ticket_id = externalId.startsWith("zendesk-")
-      ? externalId.slice("zendesk-".length)
-      : "";
+    // Com várias cartas: "zendesk-12345-2de3" (carta 2 de 3).
+    const origem = lerExternalId(doc.external_id);
+    const ticket_id = origem ? origem.ticket_id : "";
+    const parte = origem ? origem.parte : 0;
+    const total = origem ? origem.total : 0;
     // Apenas dígitos — o ticket_id é interpolado em URLs da API Zendesk
     const ticketIdValido = /^\d+$/.test(ticket_id);
     const signer_email = String(doc.signers?.[0]?.email || "");
@@ -677,6 +764,8 @@ app.post("/webhook/zapsign", webhookLimiter, validateZapSignSecret, async (req, 
         tipo: "signed",
         doc_token: doc.token,
         signer_email,
+        parte,
+        total,
       });
       return;
     }
@@ -692,7 +781,7 @@ app.post("/webhook/zapsign", webhookLimiter, validateZapSignSecret, async (req, 
         signer_email: mascararEmailOpcional(signer_email),
         motivo_informado: motivo.length > 0,
       });
-      await registrarEventoEResponder(res, { ticket_id, tipo: "refused", signer_email, motivo });
+      await registrarEventoEResponder(res, { ticket_id, tipo: "refused", signer_email, motivo, parte, total });
       return;
     }
 
@@ -777,3 +866,6 @@ function encerrar(signal) {
 
 process.on("SIGTERM", () => encerrar("SIGTERM"));
 process.on("SIGINT", () => encerrar("SIGINT"));
+
+// Para os testes de ponta a ponta (tests/cartas.test.js) poderem encerrar o servidor.
+module.exports = { app, server, worker };

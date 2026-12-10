@@ -26,6 +26,13 @@ function mascararPayloadFinalizado(payload) {
   }
   if (masked.email) masked.email = maskEmail(masked.email);
   if (masked.phone) masked.phone = String(masked.phone).replace(/\d(?=\d{4})/g, "*");
+  if (Array.isArray(masked.assinantes)) {
+    masked.assinantes = masked.assinantes.map((a) => ({
+      ...a,
+      cpf: a.cpf ? maskIdentityDocument(a.cpf) : a.cpf,
+      email: a.email ? maskEmail(a.email) : a.email,
+    }));
+  }
   return masked;
 }
 
@@ -33,6 +40,9 @@ function mascararJobFinalizado(job) {
   job.payload = mascararPayloadFinalizado(job.payload);
   if (job.zapsign_doc?.signer_email) {
     job.zapsign_doc = { ...job.zapsign_doc, signer_email: maskEmail(job.zapsign_doc.signer_email) };
+  }
+  if (Array.isArray(job.cartas)) {
+    job.cartas = job.cartas.map((c) => (c.signer_email ? { ...c, signer_email: maskEmail(c.signer_email) } : c));
   }
   return job;
 }
@@ -118,12 +128,25 @@ async function marcarDocumentoCriado(ticketId, docState) {
   });
 }
 
-async function marcarCriacaoDocumentoIniciada(ticketId) {
+async function marcarCriacaoDocumentoIniciada(ticketId, parte = 0) {
   const existing = await lerJob(ticketId);
-  return atualizarJobZendesk(ticketId, {
+  const patch = {
     status: "creating",
     attempts: (existing?.attempts || 0) + 1,
     creating_started_at: new Date().toISOString(),
+  };
+  if (parte) patch.creating_parte = parte;
+  return atualizarJobZendesk(ticketId, patch);
+}
+
+/**
+ * Várias cartas: guarda as já criadas. Enquanto faltar alguma, o job volta
+ * para "pending" e continua da próxima; com todas, fica "document_created".
+ */
+async function marcarCartaCriada(ticketId, cartas, todas) {
+  return atualizarJobZendesk(ticketId, {
+    status: todas ? "document_created" : "pending",
+    cartas,
   });
 }
 
@@ -239,8 +262,12 @@ async function limparJobsFinalizadosAntigos() {
 const eventosDir = path.join(jobsDir, "zapsign-eventos");
 const TIPOS_EVENTO = ["signed", "refused"];
 
-function idEvento(ticketId, tipo) {
-  return `${normalizarTicketId(ticketId)}-${tipo}`;
+// Com várias cartas, cada uma tem o seu evento (senão a assinatura da 2ª
+// seria descartada enquanto a da 1ª ainda estivesse pendente).
+function idEvento(ticketId, tipo, parte = 0) {
+  return parte
+    ? `${normalizarTicketId(ticketId)}-${Number(parte)}-${tipo}`
+    : `${normalizarTicketId(ticketId)}-${tipo}`;
 }
 
 function caminhoEvento(id) {
@@ -260,9 +287,9 @@ async function lerEventoZapSign(id) {
  * Grava o evento. Um evento igual ainda pendente não é sobrescrito (webhook
  * repetido não zera as retentativas); um que já falhou de vez é recriado.
  */
-async function salvarEventoZapSign({ ticket_id, tipo, doc_token = "", signer_email = "", motivo = "" }) {
+async function salvarEventoZapSign({ ticket_id, tipo, doc_token = "", signer_email = "", motivo = "", parte = 0, total = 0 }) {
   if (!TIPOS_EVENTO.includes(tipo)) throw new Error(`Tipo de evento invalido: ${tipo}`);
-  const id = idEvento(ticket_id, tipo);
+  const id = idEvento(ticket_id, tipo, parte);
   const existing = await lerEventoZapSign(id);
   if (existing && existing.status === "pending") return existing;
 
@@ -279,6 +306,10 @@ async function salvarEventoZapSign({ ticket_id, tipo, doc_token = "", signer_ema
     signer_email: String(signer_email || ""),
     motivo: String(motivo || ""),
   };
+  if (parte) {
+    evento.parte = Number(parte);
+    evento.total = Number(total);
+  }
   await fs.mkdir(eventosDir, { recursive: true, mode: 0o700 });
   await escreverJsonAtomico(caminhoEvento(id), evento);
   return evento;
@@ -378,6 +409,7 @@ module.exports = {
   agendarRetentativa,
   marcarCriacaoDocumentoIniciada,
   marcarDocumentoCriado,
+  marcarCartaCriada,
   marcarJobFalhou,
   marcarJobRevisao,
   removerJobZendesk,

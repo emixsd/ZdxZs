@@ -75,6 +75,15 @@ test("com tipo carta_saude, usa o modelo da carta", async () => {
   assert.equal(enviados[0].body.template_id, "modelo-carta");
 });
 
+test("carta do responsável sem modelo próprio não usa o do viajante", async () => {
+  enviados.length = 0;
+  await assert.rejects(
+    criarDocumento({ ...dados, tipo: "carta_saude", responsavel: "Márcia" }),
+    /CARTA_SAUDE_RESPONSAVEL/
+  );
+  assert.equal(enviados.length, 0);
+});
+
 test("tipo sem modelo nunca cai no contrato", async () => {
   enviados.length = 0;
   await assert.rejects(criarDocumento({ ...dados, tipo: "outro" }), /Nenhum modelo configurado/);
